@@ -27,7 +27,7 @@ const MAX_ENTRY_HOPS = 4
 // (www.index-education.net) ou une page servie par le portail.
 const TRUSTED_HOST_SUFFIXES = ['monlycee.net', 'index-education.net', 'index-education.com']
 
-const MAX_MESSAGES = 6
+const MAX_MESSAGES = 3
 const MAX_MESSAGES_PER_THREAD = 12
 
 const SUBJECT_COLORS = [
@@ -376,19 +376,6 @@ function budgetExhausted() {
   )
 }
 
-/**
- * Trace compacte des allers-retours PRONOTE (lettre d'hôte + statut), pour
- * savoir où passe le budget de requêtes sans révéler d'adresse ni de jeton.
- *
- * @param {{ budget?: { trace?: string[] } } | undefined} options
- * @param {string} token
- */
-function noteTrace(options, token) {
-  const trace = options?.budget?.trace
-  if (!Array.isArray(trace) || trace.length >= 80) return
-  trace.push(token)
-}
-
 function takeSubrequest(options) {
   const budget = options?.budget
   if (!budget) return
@@ -528,16 +515,6 @@ async function fetchWithJar(url, init, jar, options) {
     }
 
     jar.absorb(response, current.toString())
-    noteTrace(
-      options,
-      `${
-        host === options.entryHost
-          ? 'P'
-          : isEntHostname(host) || host.endsWith('monlycee.net')
-            ? 'E'
-            : 'X'
-      }${response.status}`,
-    )
 
     const location = response.headers.get('location')
     if (response.status >= 300 && response.status < 400 && location) {
@@ -1348,7 +1325,7 @@ export async function readEntryPage(url, jar, options) {
  * @param {{ headerFor(url: string): string; absorb(response: Response, url: string): void; allowHost?(host: string): void }} config.jar
  * @param {typeof fetch} [config.fetchImpl]
  */
-export async function openPronoteSession({
+export async function openPronoteEntry({
   url,
   jar,
   fetchImpl = fetch,
@@ -1497,10 +1474,37 @@ export async function openPronoteSession({
   // Sans numéro de version dans la page, la présence des indicateurs CrA/CoA
   // signale une version récente (format id/dataSec).
   const version = parseVersion(page.html) ?? (attributes.CrA !== undefined ? [2025, 1, 3] : null)
+  // L'entrée est acquise : la session peut s'ouvrir dans une autre invocation,
+  // qui repart avec son propre quota de sous-requêtes.
+  return { url: normalized, root, attributes, version }
+}
+
+/**
+ * Ouvre la session PRONOTE à partir d'une entrée déjà obtenue (quatre
+ * requêtes, comptées dans l'invocation courante).
+ *
+ * @param {object} config
+ * @param {{ root: string; attributes: Record<string, string>; version: number[] | null }} config.entry
+ * @param {{ headerFor(url: string): string; absorb(response: Response, url: string): void; allowHost?(host: string): void }} config.jar
+ * @param {typeof fetch} [config.fetchImpl]
+ * @param {((failure: unknown) => void) | null} [config.recordFailure]
+ * @param {{ used: number; max: number } | null} [config.budget]
+ */
+export async function resumePronoteSession({
+  entry,
+  jar,
+  fetchImpl = fetch,
+  recordFailure = null,
+  budget = null,
+}) {
+  const host = normalizeHost(new URL(entry.root).hostname)
+  if (typeof jar.allowHost === 'function') jar.allowHost(host)
+  const allowedHosts = new Set([host])
+  const attributes = entry.attributes
   const session = new PronoteSession({
-    root,
+    root: entry.root,
     attributes,
-    version,
+    version: entry.version,
     fetchImpl,
     jar,
     allowedHosts,
@@ -1637,6 +1641,25 @@ export async function openPronoteSession({
   }
 }
 
+/**
+ * Ouvre PRONOTE en une seule fois : page d'entrée puis session.
+ *
+ * @param {object} config
+ * @param {string} config.url
+ * @param {{ headerFor(url: string): string; absorb(response: Response, url: string): void; allowHost?(host: string): void }} config.jar
+ * @param {typeof fetch} [config.fetchImpl]
+ */
+export async function openPronoteSession(config) {
+  const entry = await openPronoteEntry(config)
+  return resumePronoteSession({
+    entry,
+    jar: config.jar,
+    fetchImpl: config.fetchImpl || fetch,
+    recordFailure: config.recordFailure || null,
+    budget: config.budget || null,
+  })
+}
+
 /* ------------------------------------------------------------------ */
 /* Normalisation                                                      */
 /* ------------------------------------------------------------------ */
@@ -1740,6 +1763,7 @@ function periodKey(name, index) {
 export async function readSchoolData(connection, options = {}) {
   const { session, options: generalOptions, resource } = connection
   const fetchImpl = options.fetchImpl || fetch
+  const budget = session?.budget || options.budget || null
 
   const general = generalOptions?.data?.General ?? generalOptions?.donnees?.General ?? {}
   const periodsRaw = general.ListePeriodes ?? []
@@ -1772,6 +1796,14 @@ export async function readSchoolData(connection, options = {}) {
     periods.find((period) => period.start && period.end && period.start <= todayIso && todayIso <= period.end) ??
     periods[periods.length - 1] ??
     null
+  // La période en cours passe en premier : si le quota de l'invocation
+  // s'épuise, l'élève a au moins les notes qui l'intéressent.
+  const orderedPeriods = currentPeriod
+    ? [currentPeriod, ...periods.filter((period) => period.id !== currentPeriod.id)]
+    : periods
+  /** Reste-t-il assez de sous-requêtes pour cette invocation ? */
+  const canRequest = (needed = 1) =>
+    !budget || !Number.isFinite(budget.max) || budget.max - budget.used >= needed
 
   const subjects = new Map()
   const teachersBySubject = new Map()
@@ -1780,7 +1812,8 @@ export async function readSchoolData(connection, options = {}) {
   let generalAverage = null
   let classGeneralAverage = null
 
-  for (const period of periods) {
+  for (const period of orderedPeriods) {
+    if (!canRequest()) break
     let response
     try {
       response = await session.request(
@@ -1789,6 +1822,7 @@ export async function readSchoolData(connection, options = {}) {
         198,
       )
     } catch (error) {
+      if (error instanceof PronoteError && error.code === 'PRONOTE_BUDGET') break
       if (error instanceof PronoteError && error.code === 'PRONOTE_REFUSED') continue
       throw error
     }
@@ -1881,8 +1915,9 @@ export async function readSchoolData(connection, options = {}) {
 
   const lessons = []
   if (weekNumber !== null) {
-    const weeks = [weekNumber, weekNumber + 1, weekNumber + 2].filter((week) => week > 0)
+    const weeks = [weekNumber, weekNumber + 1].filter((week) => week > 0)
     for (const week of weeks) {
+      if (!canRequest()) break
       let response
       try {
         response = await session.request(
@@ -1905,6 +1940,7 @@ export async function readSchoolData(connection, options = {}) {
           16,
         )
       } catch (error) {
+        if (error instanceof PronoteError && error.code === 'PRONOTE_BUDGET') break
         if (error instanceof PronoteError && error.code === 'PRONOTE_REFUSED') continue
         throw error
       }
@@ -1974,8 +2010,8 @@ export async function readSchoolData(connection, options = {}) {
   }
 
   const homework = []
-  if (weekNumber !== null) {
-    const lastWeek = weekNumber + 2
+  if (weekNumber !== null && canRequest()) {
+    const lastWeek = weekNumber + 1
     try {
       const response = await session.request(
         'PageCahierDeTexte',
@@ -2012,12 +2048,13 @@ export async function readSchoolData(connection, options = {}) {
         })
       }
     } catch (error) {
-      if (!(error instanceof PronoteError && error.code === 'PRONOTE_REFUSED')) throw error
+      if (!(error instanceof PronoteError && ['PRONOTE_REFUSED', 'PRONOTE_BUDGET'].includes(error.code)))
+        throw error
     }
   }
 
   const lifeEvents = []
-  if (currentPeriod) {
+  if (currentPeriod && canRequest()) {
     try {
       const response = await session.request(
         'PagePresence',
@@ -2079,12 +2116,14 @@ export async function readSchoolData(connection, options = {}) {
         }
       }
     } catch (error) {
-      if (!(error instanceof PronoteError && error.code === 'PRONOTE_REFUSED')) throw error
+      if (!(error instanceof PronoteError && ['PRONOTE_REFUSED', 'PRONOTE_BUDGET'].includes(error.code)))
+        throw error
     }
   }
 
   const threads = []
-  try {
+  const canFetchMessages = canRequest(8)
+  if (canFetchMessages) try {
     const response = await session.request(
       'ListeMessagerie',
       { avecMessage: true, avecLu: true, possessionMessageDiscussionUnique: null },
@@ -2119,7 +2158,8 @@ export async function readSchoolData(connection, options = {}) {
           }))
           .filter((message) => message.body)
       } catch (error) {
-        if (!(error instanceof PronoteError && error.code === 'PRONOTE_REFUSED')) throw error
+        if (!(error instanceof PronoteError && ['PRONOTE_REFUSED', 'PRONOTE_BUDGET'].includes(error.code)))
+        throw error
       }
       if (!messages.length) continue
 
@@ -2157,11 +2197,13 @@ export async function readSchoolData(connection, options = {}) {
       })
     }
   } catch (error) {
-    if (!(error instanceof PronoteError && error.code === 'PRONOTE_REFUSED')) throw error
+    if (!(error instanceof PronoteError && ['PRONOTE_REFUSED', 'PRONOTE_BUDGET'].includes(error.code)))
+      throw error
   }
 
   const news = []
-  try {
+  const canFetchNews = canRequest(4)
+  if (canFetchNews) try {
     const response = await session.request(
       'PageActualites',
       { modesAffActus: { _T: 26, V: '[0]' } },
@@ -2184,7 +2226,8 @@ export async function readSchoolData(connection, options = {}) {
       })
     }
   } catch (error) {
-    if (!(error instanceof PronoteError && error.code === 'PRONOTE_REFUSED')) throw error
+    if (!(error instanceof PronoteError && ['PRONOTE_REFUSED', 'PRONOTE_BUDGET'].includes(error.code)))
+      throw error
   }
 
   for (const [subjectId, teachers] of teachersBySubject) {

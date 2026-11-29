@@ -23,8 +23,17 @@ interface LoginPayload {
   schoolError?: SchoolError | null
   pronoteUrl?: string | null
   verifiedAt?: string
+  /** Jeton à usage unique : la suite de la synchronisation PRONOTE. */
+  syncToken?: string | null
   error?: string
   message?: string
+}
+
+interface SchoolPayload {
+  student?: Partial<Student> | null
+  school?: SchoolData | null
+  schoolError?: SchoolError | null
+  pronoteUrl?: string | null
 }
 
 export interface MonlyceeSignInResult {
@@ -69,6 +78,33 @@ export function savePronoteUrl(url: string): void {
     if (url.trim()) localStorage.setItem(PRONOTE_URL_KEY, url.trim())
   } catch {
     // Le stockage local peut être indisponible (navigation privée).
+  }
+}
+
+/**
+ * Lit les données PRONOTE dans une seconde invocation : la connexion et la
+ * synchronisation ne tiennent pas sous le quota de sous-requêtes de
+ * l'hébergeur. Un échec ici laisse la connexion MonLycée intacte.
+ */
+async function fetchSchoolSession(token: string): Promise<SchoolPayload | null> {
+  const controller = new AbortController()
+  const timeout = window.setTimeout(() => controller.abort(), 90_000)
+
+  try {
+    const response = await fetch(`${AUTH_API_URL}/api/monlycee/school`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ token }),
+      signal: controller.signal,
+      cache: 'no-store',
+      credentials: 'omit',
+    })
+    if (!response.ok) return null
+    return (await response.json()) as SchoolPayload
+  } catch {
+    return null
+  } finally {
+    window.clearTimeout(timeout)
   }
 }
 
@@ -120,26 +156,54 @@ export async function signInWithMonlyceePassword(
         'Le serveur a renvoyé des données PRONOTE incomplètes. Réessaie dans quelques instants. · code C4',
       )
     }
-    const school = isSchool(payload.school) ? payload.school : null
+    // Seconde invocation : la session PRONOTE ouverte par la connexion est
+    // reprise pour lire les notes, l'emploi du temps et la messagerie.
+    const followUp = payload.syncToken ? await fetchSchoolSession(payload.syncToken) : null
+
+    const followUpSchool = followUp?.school
+    const school = isSchool(followUpSchool)
+      ? followUpSchool
+      : isSchool(payload.school)
+        ? payload.school
+        : null
+    const followUpStudent = followUp?.student ?? undefined
+    const knownStudent = isStudent(followUpStudent) ? followUpStudent : null
+    const resolvedPronoteUrl = followUp?.pronoteUrl || payload.pronoteUrl || null
     // Une adresse devinée n'est mémorisée que si elle a réellement ouvert
     // PRONOTE ; une adresse saisie à la main est conservée telle quelle.
-    if (payload.pronoteUrl && (school || pronoteUrl?.trim())) {
-      savePronoteUrl(payload.pronoteUrl)
+    if (resolvedPronoteUrl && (school || pronoteUrl?.trim())) {
+      savePronoteUrl(resolvedPronoteUrl)
     }
+
+    const followUpError =
+      followUp?.schoolError && typeof followUp.schoolError.message === 'string'
+        ? followUp.schoolError
+        : null
+    const loginError =
+      payload.schoolError && typeof payload.schoolError.message === 'string'
+        ? payload.schoolError
+        : null
 
     return {
       student: {
         ...payload.student,
+        ...(knownStudent ?? {}),
         authMethod: 'password',
         authLabel: 'MonLycée.net',
         subject: payload.student.subject || username,
       },
       school,
       schoolError:
-        payload.schoolError && typeof payload.schoolError.message === 'string'
-          ? payload.schoolError
-          : null,
-      pronoteUrl: payload.pronoteUrl ?? null,
+        followUpError ??
+        loginError ??
+        (payload.syncToken && !followUp
+          ? {
+              code: 'C5',
+              message:
+                'PRONOTE n’a pas pu être synchronisé. Réessaie dans quelques instants. · code C5',
+            }
+          : null),
+      pronoteUrl: resolvedPronoteUrl,
     }
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') {

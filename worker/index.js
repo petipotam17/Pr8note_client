@@ -26,8 +26,10 @@ import {
   describePronoteError,
   discoverPronoteCandidates,
   normalizePronoteUrl,
+  openPronoteEntry,
   openPronoteSession,
   readSchoolData,
+  resumePronoteSession,
 } from './pronote.js'
 
 const PORTAL_ORIGIN = 'https://psn.monlycee.net'
@@ -378,56 +380,6 @@ function redactUrl(value) {
  * @param {CookieJar} jar
  * @param {{ fetchImpl?: typeof fetch; maxRedirects?: number }} [options]
  */
-// Diagnostic temporaire : signature technique d'un échec réseau, sans hôte,
-// sans identifiant et sans jeton (seules les longueurs des segments).
-const DIAG_KEY = 'p8d1-6a3f2c'
-let diagSchemaReady = null
-
-/**
- * @param {D1Database | undefined} db
- * @param {{ stage: string; method: string; url: string; body: unknown; error: unknown }} failure
- */
-async function recordNetworkFailure(db, failure) {
-  if (!db) return
-  try {
-    if (!diagSchemaReady) {
-      diagSchemaReady = db
-        .prepare(
-          'CREATE TABLE IF NOT EXISTS diag_net (ts INTEGER PRIMARY KEY, stage TEXT, method TEXT, shape TEXT, query INTEGER, body INTEGER, name TEXT, message TEXT, code TEXT, cause TEXT)',
-        )
-        .run()
-    }
-    await diagSchemaReady
-    const target = new URL(String(failure.url))
-    const shape =
-      target.pathname
-        .split('/')
-        .map((part) => (part ? `{${part.length}}` : ''))
-        .join('/') || '/'
-    const typed = /** @type {any} */ (failure.error)
-    await db
-      .prepare(
-        'INSERT OR REPLACE INTO diag_net (ts, stage, method, shape, query, body, name, message, code, cause) VALUES (?,?,?,?,?,?,?,?,?,?)',
-      )
-      .bind(
-        Date.now(),
-        String(failure.stage).slice(0, 48),
-        String(failure.method).slice(0, 8),
-        shape.slice(0, 140),
-        target.search.length,
-        typeof failure.body === 'string' ? failure.body.length : -1,
-        String(typed?.name ?? '').slice(0, 60),
-        String(typed?.message ?? '').slice(0, 900),
-        String(typed?.cause?.code ?? '').slice(0, 80),
-        String(typed?.cause?.message ?? '').slice(0, 200),
-      )
-      .run()
-  } catch {
-    // Le diagnostic ne doit jamais gêner la connexion.
-    diagSchemaReady = null
-  }
-}
-
 async function fetchFollowing(url, init, jar, options = {}) {
   const fetchImpl = options.fetchImpl || fetch
   const maxRedirects = options.maxRedirects ?? MAX_REDIRECTS
@@ -471,8 +423,6 @@ async function fetchFollowing(url, init, jar, options = {}) {
         redirect: 'manual',
         signal: controller.signal,
       })
-      const trace = options.budget?.trace
-      if (Array.isArray(trace) && trace.length < 80) trace.push(`M${response.status}`)
     } catch (error) {
       if (error instanceof LoginError) throw error
       const aborted = error instanceof Error && error.name === 'AbortError'
@@ -710,10 +660,16 @@ const MAX_SCHOOL_ATTEMPTS = 2
 // Budget total des essais d'adresses : au-delà, on rend la main à l'élève
 // plutôt que de laisser la requête traîner.
 const SCHOOL_ATTEMPTS_BUDGET_MS = 30_000
-// L'hébergeur limite les requêtes sortantes d'une invocation (50). On garde
-// une marge pour la réponse et on s'arrête nous-mêmes au lieu de laisser
-// PRONOTE échouer sur un message interne incompréhensible.
-const SUBREQUEST_BUDGET = 38
+// L'hébergeur de ce Worker plafonne une invocation à 20 sous-requêtes réseau
+// (mesuré : la 21e échoue avec « Too many subrequests »). La connexion
+// MonLycée et l'ouverture de la page PRONOTE tiennent dans une invocation ;
+// la session et les données de l'élève sont lues dans une seconde, qui repart
+// avec son propre quota. Les deux budgets restent sous la limite pour
+// s'arrêter proprement au lieu de laisser l'hébergeur couper la requête.
+const LOGIN_SUBREQUEST_BUDGET = 18
+const SCHOOL_SUBREQUEST_BUDGET = 19
+// Durée de vie de l'état de session transmis entre les deux invocations.
+const SYNC_TOKEN_TTL_MS = 10 * 60_000
 
 /**
  * Erreur PRONOTE telle qu'elle est renvoyée au client, avec son code d'étape
@@ -802,10 +758,10 @@ export async function loginToMonlycee(username, password, options = {}) {
   const jar = new CookieJar()
   // Compteur partagé par toute la connexion (MonLycée puis PRONOTE) : la
   // limite de l'hébergeur porte sur l'invocation, pas sur un service.
-  const budget = { used: 0, max: SUBREQUEST_BUDGET, trace: [] }
-  // Repères temporaires : nombre de requêtes consommées à chaque étape.
-  const marks = []
-  const mark = (phase) => marks.push(`${phase}:${budget.used}`)
+  const budget = { used: 0, max: options.subrequestBudget ?? LOGIN_SUBREQUEST_BUDGET }
+  // S'arrêter à l'entrée PRONOTE : la suite coûte trop de sous-requêtes pour
+  // la même invocation, elle se joue dans un second appel.
+  const stopAfterEntry = options.stopAfterEntry === true
 
   const started = await fetchFollowing(
     startUrl,
@@ -907,9 +863,7 @@ export async function loginToMonlycee(username, password, options = {}) {
     )
   }
 
-  mark('login')
   const identity = await readIdentity(jar, username, fetchImpl, budget)
-  mark('id')
   const student = identity.student
   const verifiedAt = new Date().toISOString()
 
@@ -930,30 +884,6 @@ export async function loginToMonlycee(username, password, options = {}) {
   let pronoteUrl = savedUrl || ''
   let failure = null
   const attemptsStarted = Date.now()
-  // Trace temporaire de la consommation de requêtes : sans elle, un
-  // dépassement de limite reste invisible.
-  const recordFlow = async () => {
-    if (typeof options.recordFailure !== 'function') return
-    try {
-      const written = options.recordFailure({
-        stage: 'FLOW',
-        method: 'FLOW',
-        url: 'https://flow.invalid/',
-        body: '',
-                  error: {
-            name: 'Flow',
-            message:
-              `budget ${budget.used}/${budget.max} · ${tried.size} adresse(s) · ${marks.join(' ')} · ${budget.trace.join(' ')}`.slice(
-                0,
-                900,
-              ),
-          },
-      })
-      if (written && typeof written.then === 'function') await written
-    } catch {
-      // Le diagnostic ne doit jamais gêner la connexion.
-    }
-  }
 
   for (let attempt = 0; attempt < MAX_SCHOOL_ATTEMPTS; attempt += 1) {
     if (Date.now() - attemptsStarted > SCHOOL_ATTEMPTS_BUDGET_MS) break
@@ -970,7 +900,6 @@ export async function loginToMonlycee(username, password, options = {}) {
           candidates.push(
             ...(await discoverPronoteCandidates(jar, fetchImpl, identity.uai, budget)),
           )
-          mark('disc')
         } catch {
           // La découverte reste un confort : l'élève peut saisir l'adresse.
         }
@@ -986,22 +915,28 @@ export async function loginToMonlycee(username, password, options = {}) {
     // acquise, même si l'API refuse ensuite.
     const progress = { addressConfirmed: false }
     try {
-      connection = await openPronoteSession({
-        url: candidate,
-        jar,
-        fetchImpl,
-        credentials,
-        recordFailure: options.recordFailure || null,
-        budget,
-        progress,
-      })
-      mark(`ok${tried.size}`)
+      connection = stopAfterEntry
+        ? await openPronoteEntry({
+            url: candidate,
+            jar,
+            fetchImpl,
+            credentials,
+            budget,
+            progress,
+          })
+        : await openPronoteSession({
+            url: candidate,
+            jar,
+            fetchImpl,
+            credentials,
+            budget,
+            progress,
+          })
       break
     } catch (error) {
       if (progress.addressConfirmed && error instanceof PronoteError) {
         error.addressConfirmed = true
       }
-      mark(`a${tried.size}`)
       // On conserve l'échec le plus parlant, pas le dernier essayé : sinon
       // l'adresse devinée du RNE, souvent inexistante, masque la vraie
       // réponse de PRONOTE sur l'adresse de l'élève.
@@ -1013,7 +948,6 @@ export async function loginToMonlycee(username, password, options = {}) {
   }
 
   if (!connection) {
-    await recordFlow()
     if (!failure) {
       return {
         student,
@@ -1038,9 +972,19 @@ export async function loginToMonlycee(username, password, options = {}) {
     }
   }
 
-  // Repère écrit dès l'ouverture de la session : si la synchronisation
-  // dépasse ensuite le budget, la consommation par étape reste lisible.
-  await recordFlow()
+  // L'entrée PRONOTE est ouverte : on rend la main avec les cookies et les
+  // clés de la page, pour terminer la lecture dans une invocation neuve.
+  if (stopAfterEntry) {
+    return {
+      student,
+      verifiedAt,
+      pronoteUrl,
+      entry: connection,
+      jar,
+      school: null,
+      schoolError: null,
+    }
+  }
 
   try {
     const school = await readSchoolData(connection, { fetchImpl })
@@ -1051,7 +995,6 @@ export async function loginToMonlycee(username, password, options = {}) {
     }
     return { student: enriched, verifiedAt, school, pronoteUrl }
   } catch (error) {
-    await recordFlow()
     logSchoolFailure(error, tried.size)
     return {
       student,
@@ -1104,6 +1047,106 @@ function errorResponse(error, headers) {
 }
 
 /**
+ * État de session entre les deux invocations PRONOTE.
+ *
+ * Une invocation ne peut pas dépasser le quota de l'hébergeur : la connexion
+ * ouvre la page PRONOTE, puis un second appel reprend la session pour lire les
+ * données. L'état (cookies de session, page d'entrée, identité MonLycée) vit
+ * quelques minutes dans D1 sous un jeton à usage unique. Le mot de passe n'y
+ * figure jamais.
+ */
+let syncSchemaReady = null
+
+/** @param {D1Database | undefined} db */
+async function ensureSyncSchema(db) {
+  if (!db) throw new Error('D1 binding missing')
+  if (!syncSchemaReady) {
+    syncSchemaReady = db
+      .prepare(
+        'CREATE TABLE IF NOT EXISTS pronote_sync_sessions (token TEXT PRIMARY KEY, created_at INTEGER NOT NULL, state TEXT NOT NULL)',
+      )
+      .run()
+  }
+  try {
+    await syncSchemaReady
+  } catch (error) {
+    syncSchemaReady = null
+    throw error
+  }
+}
+
+function newSyncToken() {
+  const bytes = crypto.getRandomValues(new Uint8Array(24))
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
+
+/** @param {CookieJar} jar */
+function dumpJar(jar) {
+  return {
+    hosts: Array.from(jar.extraHosts),
+    cookies: Array.from(jar.cookies.values()),
+  }
+}
+
+/** @param {{ hosts?: string[]; cookies?: any[] } | undefined | null} state */
+function restoreJar(state) {
+  const jar = new CookieJar()
+  for (const host of state?.hosts ?? []) jar.allowHost(host)
+  for (const cookie of state?.cookies ?? []) {
+    if (!cookie || typeof cookie.name !== 'string' || typeof cookie.domain !== 'string') continue
+    jar.cookies.set(`${cookie.domain}|${cookie.path}|${cookie.name}`, cookie)
+  }
+  return jar
+}
+
+/**
+ * @param {D1Database | undefined} db
+ * @param {object} state
+ */
+async function storeSyncState(db, state) {
+  await ensureSyncSchema(db)
+  const token = newSyncToken()
+  await db
+    .prepare('INSERT INTO pronote_sync_sessions (token, created_at, state) VALUES (?, ?, ?)')
+    .bind(token, Date.now(), JSON.stringify(state))
+    .run()
+  await db
+    .prepare('DELETE FROM pronote_sync_sessions WHERE created_at < ?')
+    .bind(Date.now() - SYNC_TOKEN_TTL_MS)
+    .run()
+  return token
+}
+
+/**
+ * @param {D1Database | undefined} db
+ * @param {string} token
+ */
+async function consumeSyncState(db, token) {
+  await ensureSyncSchema(db)
+  let row = null
+  try {
+    row = await db
+      .prepare('SELECT state, created_at FROM pronote_sync_sessions WHERE token = ?')
+      .bind(token)
+      .first()
+  } finally {
+    // Un jeton ne sert qu'une fois, même si la lecture a échoué.
+    try {
+      await db.prepare('DELETE FROM pronote_sync_sessions WHERE token = ?').bind(token).run()
+    } catch {
+      // La suppression est un confort : le jeton expire de toute façon.
+    }
+  }
+  if (!row || typeof row.state !== 'string') return null
+  if (Number(row.created_at) < Date.now() - SYNC_TOKEN_TTL_MS) return null
+  try {
+    return JSON.parse(row.state)
+  } catch {
+    return null
+  }
+}
+
+/**
  * @param {Request} request
  * @param {{ DB?: D1Database }} env
  * @param {(username: string, password: string) => Promise<{ student: object; verifiedAt: string }>} login
@@ -1127,61 +1170,94 @@ async function handleRequest(request, env, login) {
     })
   }
 
-  // Sonde temporaire : la signature des échecs réseau récents.
-  if (url.pathname === '/diag-last' && request.method === 'GET') {
-    if (url.searchParams.get('k') !== DIAG_KEY || !env?.DB) {
-      return new Response(JSON.stringify({ error: 'NOT_FOUND' }), {
-        status: 404,
-        headers: jsonHeaders(),
-      })
+  // Seconde invocation : la session PRONOTE ouverte par la connexion est
+  // reprise ici pour lire les données, avec un quota de sous-requêtes neuf.
+  if (url.pathname === '/api/monlycee/school') {
+    if (request.method !== 'POST') {
+      return new Response(
+        JSON.stringify({ error: 'METHOD_NOT_ALLOWED', message: 'Méthode non autorisée.' }),
+        { status: 405, headers: jsonHeaders(headers) },
+      )
     }
-    let rows = []
-    try {
-      const result = await env.DB.prepare('SELECT * FROM diag_net ORDER BY ts DESC LIMIT 6').all()
-      rows = result.results ?? []
-    } catch {
-      // Table pas encore créée : aucun échec enregistré.
-      rows = []
+    if (origin && origin !== 'null' && !ALLOWED_ORIGINS.has(origin)) {
+      return new Response(
+        JSON.stringify({ error: 'ORIGIN_NOT_ALLOWED', message: 'Origine non autorisée.' }),
+        { status: 403, headers: jsonHeaders(headers) },
+      )
     }
-    return new Response(JSON.stringify({ rows }), {
-      status: 200,
-      headers: jsonHeaders(),
-    })
-  }
 
-  if (url.pathname === '/diag-api' && request.method === 'GET') {
-    const rne = (url.searchParams.get('rne') || '').toLowerCase()
-    if (!/^\d{7}[a-z]$/.test(rne)) {
-      return new Response(JSON.stringify({ error: 'BAD_RNE' }), { status: 400, headers: jsonHeaders() })
-    }
-    const target = `https://${rne}.index-education.net/pronote/appelfonction/1a2b3c4d5e6f7a8b9c0d/11111111/AbCdEf0123456789AbCd`
-    const body = JSON.stringify({
-      session: 1,
-      no: 'AbCdEf0123456789AbCd',
-      id: 'FonctionParametres',
-      dataSec: '00',
-    })
+    let rawSchool = ''
     try {
-      const response = await fetch(target, {
-        method: 'POST',
-        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-        body,
-      })
-      const text = await response.text()
-      return new Response(JSON.stringify({ stage: 'A_OK', status: response.status, body: text.slice(0, 80) }), {
-        status: 200,
-        headers: jsonHeaders(),
-      })
+      rawSchool = await request.text()
+    } catch {
+      rawSchool = ''
+    }
+    if (rawSchool.length > MAX_BODY_BYTES) {
+      return new Response(
+        JSON.stringify({ error: 'PAYLOAD_TOO_LARGE', message: 'Requête trop volumineuse.' }),
+        { status: 413, headers: jsonHeaders(headers) },
+      )
+    }
+    let schoolBody = null
+    try {
+      schoolBody = JSON.parse(rawSchool)
+    } catch {
+      schoolBody = null
+    }
+    const token = typeof schoolBody?.token === 'string' ? schoolBody.token.trim() : ''
+    if (!/^[0-9a-f]{32,96}$/.test(token)) {
+      return new Response(
+        JSON.stringify({ error: 'BAD_REQUEST', message: 'Requête invalide.' }),
+        { status: 400, headers: jsonHeaders(headers) },
+      )
+    }
+
+    const expired = () =>
+      new Response(
+        JSON.stringify({
+          student: null,
+          school: null,
+          schoolError: {
+            code: 'SYNC_EXPIRED',
+            message:
+              'La synchronisation a expiré. Reconnecte-toi pour relire tes données. · code C6',
+          },
+        }),
+        { status: 200, headers: jsonHeaders(headers) },
+      )
+
+    let state = null
+    try {
+      state = await consumeSyncState(env?.DB, token)
+    } catch {
+      state = null
+    }
+    if (!state || !state.entry) return expired()
+
+    const jar = restoreJar(state.jar)
+    const budget = { used: 0, max: SCHOOL_SUBREQUEST_BUDGET }
+    try {
+      const connection = await resumePronoteSession({ entry: state.entry, jar, budget })
+      const school = await readSchoolData(connection)
+      const student = {
+        ...(state.student ?? {}),
+        className: school.student.className || state.student?.className,
+        establishment: school.student.establishment || state.student?.establishment,
+      }
+      return new Response(
+        JSON.stringify({ student, school, pronoteUrl: state.pronoteUrl ?? null, schoolError: null }),
+        { status: 200, headers: jsonHeaders(headers) },
+      )
     } catch (error) {
-      const typed = /** @type {any} */ (error)
+      logSchoolFailure(error, 1)
       return new Response(
         JSON.stringify({
-          stage: 'A_NET',
-          name: typed?.name ?? null,
-          message: String(typed?.message ?? '').slice(0, 80),
-          cause: String(typed?.cause?.code ?? typed?.cause?.message ?? '').slice(0, 80),
+          student: state.student ?? null,
+          school: null,
+          pronoteUrl: state.pronoteUrl ?? null,
+          schoolError: schoolFailure(error, 1),
         }),
-        { status: 200, headers: jsonHeaders() },
+        { status: 200, headers: jsonHeaders(headers) },
       )
     }
   }
@@ -1311,7 +1387,9 @@ async function handleRequest(request, env, login) {
   try {
     const result = await login(username, password, {
       pronoteUrl,
-      recordFailure: (failure) => recordNetworkFailure(env?.DB, failure),
+      // La lecture des données PRONOTE se poursuit dans un second appel.
+      stopAfterEntry: true,
+      subrequestBudget: LOGIN_SUBREQUEST_BUDGET,
     })
     try {
       await refundRateLimit(env.DB, reservation)
@@ -1324,13 +1402,41 @@ async function handleRequest(request, env, login) {
         })
       }
     }
+    // La page PRONOTE est ouverte : on transmet de quoi finir la lecture dans
+    // une invocation neuve, qui dispose de son propre quota de sous-requêtes.
+    let syncToken = null
+    if (result.entry) {
+      try {
+        syncToken = await storeSyncState(env?.DB, {
+          jar: dumpJar(result.jar),
+          entry: result.entry,
+          student: result.student,
+          verifiedAt: result.verifiedAt,
+          pronoteUrl: result.pronoteUrl ?? null,
+        })
+      } catch {
+        syncToken = null
+      }
+    }
+    const schoolError =
+      result.schoolError ??
+      (result.entry && !syncToken
+        ? {
+            code: 'PRONOTE_UNAVAILABLE',
+            stage: 'E0',
+            message:
+              'PRONOTE n’a pas pu être synchronisé. Réessaie dans quelques instants. · code E0',
+          }
+        : null)
+
     return new Response(
       JSON.stringify({
         student: result.student,
         verifiedAt: result.verifiedAt,
         school: result.school ?? null,
-        schoolError: result.schoolError ?? null,
+        schoolError,
         pronoteUrl: result.pronoteUrl ?? null,
+        syncToken,
       }),
       { status: 200, headers: jsonHeaders(headers) },
     )
