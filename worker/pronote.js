@@ -1682,6 +1682,93 @@ export async function resumePronoteSession({
 }
 
 /**
+ * État d'une session PRONOTE déjà ouverte, pour lire les données dans une
+ * autre invocation.
+ *
+ * C'est l'état stable du protocole : clés AES dérivées, compteur d'ordre,
+ * paramètres généraux et profil. Il ne contient ni mot de passe, ni jeton ENT,
+ * ni attribut de page : ceux-ci ne survivent pas à un changement d'invocation.
+ *
+ * @param {{ session: PronoteSession; options?: unknown; resource?: unknown; attributes?: unknown }} connection
+ */
+export function dumpPronoteConnection(connection) {
+  const session = connection.session
+  const attributes = session.attributes ?? {}
+  // Seuls la session PRONOTE et l'espace sont utiles ensuite. Le jeton ENT
+  // (f) et l'identifiant (e) de la page d'entrée ne franchissent pas la
+  // frontière entre les deux invocations.
+  const kept = {}
+  for (const key of ['h', 'a']) {
+    if (attributes[key] !== undefined) kept[key] = attributes[key]
+  }
+  return {
+    session: {
+      root: session.root,
+      attributes: kept,
+      version: session.version ?? null,
+      aesKey: bytesToHex(session.aesKey),
+      aesIv: bytesToHex(session.aesIv),
+      aesIvTemp: bytesToHex(session.aesIvTemp),
+      order: Number(session.order) || 1,
+      skipEncryption: session.skipEncryption === true,
+      skipCompression: session.skipCompression === true,
+    },
+    options: connection.options ?? null,
+    resource: connection.resource ?? null,
+  }
+}
+
+/**
+ * Reprend une session PRONOTE ouverte (aucune requête de connexion).
+ *
+ * @param {{ session?: Record<string, any>; options?: unknown; resource?: unknown; attributes?: unknown } | null} state
+ * @param {{ jar: any; fetchImpl?: typeof fetch; budget?: { used: number; max: number } | null; recordFailure?: ((failure: unknown) => void) | null }} deps
+ */
+export function restorePronoteConnection(state, deps) {
+  const saved = state?.session
+  const { jar, fetchImpl = fetch, budget = null, recordFailure = null } = deps
+  let host = ''
+  try {
+    host = normalizeHost(new URL(String(saved?.root ?? '')).hostname)
+  } catch {
+    host = ''
+  }
+  if (!saved || !host || !saved.aesKey || !saved.aesIv) {
+    throw new PronoteError(
+      'PRONOTE_STATE',
+      'La synchronisation a expiré. Reconnecte-toi pour relire tes données.',
+      502,
+      'C6',
+    )
+  }
+  if (typeof jar.allowHost === 'function') jar.allowHost(host)
+  const session = new PronoteSession({
+    root: String(saved.root),
+    attributes: saved.attributes ?? {},
+    version: saved.version ?? null,
+    fetchImpl,
+    jar,
+    allowedHosts: new Set([host]),
+    recordFailure,
+    budget,
+  })
+  session.aesKey = hexToBytes(String(saved.aesKey))
+  session.aesIv = hexToBytes(String(saved.aesIv))
+  session.aesIvTemp = hexToBytes(String(saved.aesIvTemp || saved.aesIv))
+  session.order = Number(saved.order) > 0 ? Number(saved.order) : 1
+  // Le chiffrement et la compression sont figés à l'ouverture : les relire
+  // depuis l'état évite de dépendre d'attributs de page disparus.
+  session.skipEncryption = saved.skipEncryption === true
+  session.skipCompression = saved.skipCompression === true
+  session.phase = 'data'
+  return {
+    session,
+    options: state?.options ?? null,
+    resource: state?.resource ?? null,
+  }
+}
+
+/**
  * Ouvre PRONOTE en une seule fois : page d'entrée puis session.
  *
  * @param {object} config

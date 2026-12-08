@@ -5,6 +5,7 @@ import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import {
   describePronoteError,
   discoverPronoteCandidates,
+  dumpPronoteConnection,
   entLoginForm,
   entryCandidates,
   fetchSchoolData,
@@ -14,6 +15,8 @@ import {
   parseStartAttributes,
   PronoteError,
   readEntryPage,
+  readSchoolData,
+  restorePronoteConnection,
 } from './pronote.js'
 import { CookieJar } from './index.js'
 
@@ -978,4 +981,32 @@ test('le budget de requêtes s’arrête avant la limite de l’hébergeur', asy
   )
   // Aucune requête n’est partie : le plafond est respecté avant l’appel.
   assert.equal(calls, 0)
+})
+
+test('une session ouverte se reprend dans une invocation neuve', async () => {
+  const fake = createFakePronote()
+  const firstJar = new CookieJar()
+  const connection = await openPronoteSession({
+    url: 'https://lycee.index-education.net/pronote/eleve.html',
+    jar: firstJar,
+    fetchImpl: fake.fetchImpl,
+  })
+
+  // Ce qui traverse la frontière entre les deux invocations : les clés
+  // dérivées, le compteur d'ordre et les paramètres, rien de la page.
+  const state = JSON.parse(JSON.stringify(dumpPronoteConnection(connection)))
+  assert.equal(state.session.attributes.f, undefined, 'le jeton ENT ne doit pas être stocké')
+  assert.equal(state.session.attributes.e, undefined, 'l’identifiant ne doit pas être stocké')
+
+  const secondJar = new CookieJar()
+  for (const [key, cookie] of firstJar.cookies) secondJar.cookies.set(key, cookie)
+  const restored = restorePronoteConnection(state, { jar: secondJar, fetchImpl: fake.fetchImpl })
+  const school = await readSchoolData(restored)
+
+  // La session reprend sans se reconnecter : le serveur refuse un ordre ou
+  // une clé faux, donc ces données prouvent que l'état est complet.
+  assert.equal(school.source, 'pronote')
+  assert.equal(school.currentPeriodId, 'T2')
+  assert.equal(school.generalAverage, 15.5)
+  assert.ok(school.grades.length >= 1)
 })
