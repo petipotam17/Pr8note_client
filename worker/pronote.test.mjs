@@ -18,7 +18,7 @@ import {
   readSchoolData,
   restorePronoteConnection,
 } from './pronote.js'
-import { CookieJar } from './index.js'
+import { CookieJar, loginToMonlycee } from './index.js'
 
 /* ------------------------------------------------------------------ */
 /* Petit serveur PRONOTE de test                                      */
@@ -1145,4 +1145,119 @@ test('la lecture des données tient dans la seconde invocation', async () => {
     retried.max - retried.used >= 4,
     `marge insuffisante après réessai : ${retried.max - retried.used}`,
   )
+})
+
+/* ------------------------------------------------------------------ */
+/* Double combiné : portail MonLycée puis serveur PRONOTE de test      */
+/* ------------------------------------------------------------------ */
+
+const MONLYCEE_START =
+  'https://psn.monlycee.net/oauth2/start?rd=https%3A%2F%2Fpsn.monlycee.net%2F'
+const MONLYCEE_AUTH =
+  'https://auth.monlycee.net/realms/TWIDF/protocol/openid-connect/auth?client_id=psn-web-een'
+const MONLYCEE_ACTION =
+  'https://auth.monlycee.net/realms/TWIDF/login-actions/authenticate?session_code=abc&amp;execution=def'
+
+function combinedResponse(
+  status,
+  { location = '', cookies = [], body = '', type = 'text/html' } = {},
+) {
+  const headers = new Headers({ 'Content-Type': type })
+  if (location) headers.set('Location', location)
+  for (const cookie of cookies) headers.append('Set-Cookie', cookie)
+  return new Response(body, { status, headers })
+}
+
+/**
+ * Un seul `fetchImpl` sert les deux hôtes, avec un seul compteur de requêtes :
+ * c'est ce qui permet de mesurer la première invocation d'un bout à l'autre,
+ * du début MonLycée jusqu'à la session PRONOTE ouverte.
+ */
+function createCombinedPortal() {
+  const pronote = createFakePronote()
+  let requests = 0
+
+  const monlycee = (target) => {
+    if (target.startsWith(MONLYCEE_START)) {
+      return combinedResponse(302, {
+        location: MONLYCEE_AUTH,
+        cookies: ['_oauth2_proxy_csrf=csrf-1; Path=/; Domain=monlycee.net; Secure; HttpOnly'],
+      })
+    }
+    if (target.startsWith(MONLYCEE_AUTH)) {
+      return combinedResponse(200, {
+        body: `<!doctype html><html><body>
+          <form id="kc-form-login" action="${MONLYCEE_ACTION}" method="post">
+            <input name="username" />
+            <input name="password" type="password" />
+            <input type="hidden" name="login" value="Se connecter" />
+          </form>
+        </body></html>`,
+        cookies: ['AUTH_SESSION_ID=session-1; Path=/realms/TWIDF/; Secure; HttpOnly'],
+      })
+    }
+    if (target.startsWith('https://auth.monlycee.net/realms/TWIDF/login-actions/authenticate')) {
+      return combinedResponse(302, {
+        location: 'https://psn.monlycee.net/oauth2/callback?code=code-1&state=state-1',
+        cookies: ['KEYCLOAK_IDENTITY=keycloak-1; Path=/realms/TWIDF/; Secure; HttpOnly'],
+      })
+    }
+    if (target.startsWith('https://psn.monlycee.net/oauth2/callback')) {
+      return combinedResponse(302, {
+        location: 'https://psn.monlycee.net/',
+        cookies: [
+          '_oauth2_proxy_csrf=csrf-1; Path=/; Domain=monlycee.net; Secure; HttpOnly',
+          '_oauth2_proxy=portal-session; Path=/; Domain=monlycee.net; Secure; HttpOnly',
+        ],
+      })
+    }
+    if (target === 'https://psn.monlycee.net/') {
+      return combinedResponse(200, { body: '<html><body>MonLycée</body></html>' })
+    }
+    if (target === 'https://psn.monlycee.net/oauth2/userinfo') {
+      return combinedResponse(200, {
+        type: 'application/json',
+        body: JSON.stringify({
+          preferredUsername: 'camille.durand',
+          given_name: 'Camille',
+          family_name: 'Durand',
+          className: 'Terminale 4',
+          establishment: 'Lycée Victor Hugo',
+        }),
+      })
+    }
+    throw new Error(`Requête MonLycée inattendue : ${target}`)
+  }
+
+  const fetchImpl = async (url, init = {}) => {
+    requests += 1
+    const target = String(url)
+    return /(^|\.)monlycee\.net/.test(new URL(target).hostname)
+      ? monlycee(target)
+      : pronote.fetchImpl(url, init)
+  }
+
+  return { fetchImpl, count: () => requests }
+}
+
+test('la première invocation tient en un seul passage de bout en bout', async () => {
+  const portal = createCombinedPortal()
+  const result = await loginToMonlycee('camille.durand', 'secret', {
+    fetchImpl: portal.fetchImpl,
+    startUrl: MONLYCEE_START,
+    pronoteUrl: 'https://lycee.index-education.net/pronote/eleve.html',
+    stopBeforeData: true,
+  })
+
+  // Le passage est complet : identité MonLycée lue, session PRONOTE ouverte.
+  assert.equal(result.student.firstName, 'Camille')
+  assert.ok(result.connection, 'la session PRONOTE doit être ouverte')
+  assert.equal(result.schoolError, null)
+
+  // Un seul compteur, du début MonLycée jusqu'à la session ouverte, au lieu
+  // de deux mesures additionnées : la limite de l'invocation est de 19 et le
+  // reste est la marge qui absorbe les réessais réseau.
+  const used = portal.count()
+  assert.ok(used >= 8 && used <= 15, `requêtes consommées : ${used}`)
+  assert.ok(19 - used >= 4, `marge insuffisante : ${19 - used}`)
 })
