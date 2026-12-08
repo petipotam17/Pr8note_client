@@ -46,7 +46,17 @@ export function MonlyceeLoginForm({ compact = false, showProviderLink = true }: 
       setPassword('')
       signIn(result.student, result.school, result.schoolError)
       if (result.school) {
-        toast(`Connecté à PRONOTE. Bienvenue ${result.student.firstName} !`, 'success')
+        // Une synchronisation partielle garde le reste et nomme le manque :
+        // l'élève sait ce qui n'a pas pu être lu, sans perdre les autres pages.
+        const missing = [
+          ...new Set((result.school.unavailable ?? []).map((item) => item.label).filter(Boolean)),
+        ]
+        toast(
+          missing.length
+            ? `Connecté, mais tout n’a pas pu être lu : ${missing.join(', ')}. Le reste est à jour.`
+            : `Connecté à PRONOTE. Bienvenue ${result.student.firstName} !`,
+          missing.length ? 'error' : 'success',
+        )
       } else if (result.schoolError) {
         toast(result.schoolError.message, 'error')
       } else {

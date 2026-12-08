@@ -1887,6 +1887,16 @@ function periodKey(name, index) {
   return `P${index + 1}`
 }
 
+/** Libellés des jeux de données, repris tels quels dans le message à l'élève. */
+const DATASET_LABELS = {
+  notes: 'tes notes',
+  emploiDuTemps: 'ton emploi du temps',
+  travailAFaire: 'ton travail à faire',
+  vieScolaire: 'ta vie scolaire',
+  messagerie: 'ta messagerie',
+  actualites: 'les actualités du lycée',
+}
+
 /**
  * @param {Awaited<ReturnType<typeof openPronoteSession>>} connection
  * @param {{ fetchImpl?: typeof fetch }} [options]
@@ -1936,6 +1946,35 @@ export async function readSchoolData(connection, options = {}) {
   const canRequest = (needed = 1) =>
     !budget || !Number.isFinite(budget.max) || budget.max - budget.used >= needed
 
+  /** Cause courte d'un jeu de données manquant, sans donnée sensible. */
+  const reasonOf = (error) => {
+    if (error instanceof PronoteError) {
+      if (error.code === 'PRONOTE_BUDGET') return 'quota'
+      if (error.code === 'PRONOTE_REFUSED') return 'refus'
+    }
+    return 'reseau'
+  }
+  const tried = new Set()
+  const missing = new Set()
+  const unavailable = []
+  let firstError = null
+  /**
+   * Un jeu de données en échec ne doit plus emporter la synchronisation
+   * entière : on retient le manque et on rend tout ce qui a été lu.
+   */
+  const noteFailure = (dataset, error, hasData = () => false) => {
+    firstError ??= error
+    if (hasData() || missing.has(dataset)) return
+    missing.add(dataset)
+    unavailable.push({ dataset, label: DATASET_LABELS[dataset], reason: reasonOf(error) })
+  }
+  /** Jeu de données écarté faute de sous-requêtes restantes. */
+  const noteSkipped = (dataset) => {
+    if (missing.has(dataset)) return
+    missing.add(dataset)
+    unavailable.push({ dataset, label: DATASET_LABELS[dataset], reason: 'quota' })
+  }
+
   const subjects = new Map()
   const teachersBySubject = new Map()
   const grades = []
@@ -1943,6 +1982,7 @@ export async function readSchoolData(connection, options = {}) {
   let generalAverage = null
   let classGeneralAverage = null
 
+  tried.add('notes')
   for (const period of orderedPeriods) {
     if (!canRequest()) break
     let response
@@ -1955,7 +1995,8 @@ export async function readSchoolData(connection, options = {}) {
     } catch (error) {
       if (error instanceof PronoteError && error.code === 'PRONOTE_BUDGET') break
       if (error instanceof PronoteError && error.code === 'PRONOTE_REFUSED') continue
-      throw error
+      noteFailure('notes', error, () => grades.length > 0 || averages.length > 0)
+      break
     }
 
     const payload = response?.data ?? response?.donnees ?? {}
@@ -2046,6 +2087,7 @@ export async function readSchoolData(connection, options = {}) {
 
   const lessons = []
   if (weekNumber !== null) {
+    tried.add('emploiDuTemps')
     const weeks = [weekNumber, weekNumber + 1].filter((week) => week > 0)
     for (const week of weeks) {
       if (!canRequest()) break
@@ -2073,7 +2115,8 @@ export async function readSchoolData(connection, options = {}) {
       } catch (error) {
         if (error instanceof PronoteError && error.code === 'PRONOTE_BUDGET') break
         if (error instanceof PronoteError && error.code === 'PRONOTE_REFUSED') continue
-        throw error
+        noteFailure('emploiDuTemps', error, () => lessons.length > 0)
+        break
       }
 
       const payload = response?.data ?? response?.donnees ?? {}
@@ -2141,7 +2184,10 @@ export async function readSchoolData(connection, options = {}) {
   }
 
   const homework = []
+  // Quota épuisé : le jeu de données est signalé manquant, pas silencieux.
+  if (weekNumber !== null && !canRequest()) noteSkipped('travailAFaire')
   if (weekNumber !== null && canRequest()) {
+    tried.add('travailAFaire')
     const lastWeek = weekNumber + 1
     try {
       const response = await session.request(
@@ -2179,13 +2225,14 @@ export async function readSchoolData(connection, options = {}) {
         })
       }
     } catch (error) {
-      if (!(error instanceof PronoteError && ['PRONOTE_REFUSED', 'PRONOTE_BUDGET'].includes(error.code)))
-        throw error
+      noteFailure('travailAFaire', error, () => homework.length > 0)
     }
   }
 
   const lifeEvents = []
+  if (currentPeriod && !canRequest()) noteSkipped('vieScolaire')
   if (currentPeriod && canRequest()) {
+    tried.add('vieScolaire')
     try {
       const response = await session.request(
         'PagePresence',
@@ -2247,13 +2294,14 @@ export async function readSchoolData(connection, options = {}) {
         }
       }
     } catch (error) {
-      if (!(error instanceof PronoteError && ['PRONOTE_REFUSED', 'PRONOTE_BUDGET'].includes(error.code)))
-        throw error
+      noteFailure('vieScolaire', error, () => lifeEvents.length > 0)
     }
   }
 
   const threads = []
   const canFetchMessages = canRequest(8)
+  if (!canFetchMessages) noteSkipped('messagerie')
+  else tried.add('messagerie')
   if (canFetchMessages) try {
     const response = await session.request(
       'ListeMessagerie',
@@ -2288,9 +2336,8 @@ export async function readSchoolData(connection, options = {}) {
             mine: message.emetteur === true,
           }))
           .filter((message) => message.body)
-      } catch (error) {
-        if (!(error instanceof PronoteError && ['PRONOTE_REFUSED', 'PRONOTE_BUDGET'].includes(error.code)))
-        throw error
+      } catch {
+        // Une discussion illisible ne prive pas des autres.
       }
       if (!messages.length) continue
 
@@ -2328,12 +2375,13 @@ export async function readSchoolData(connection, options = {}) {
       })
     }
   } catch (error) {
-    if (!(error instanceof PronoteError && ['PRONOTE_REFUSED', 'PRONOTE_BUDGET'].includes(error.code)))
-      throw error
+    noteFailure('messagerie', error, () => threads.length > 0)
   }
 
   const news = []
   const canFetchNews = canRequest(4)
+  if (!canFetchNews) noteSkipped('actualites')
+  else tried.add('actualites')
   if (canFetchNews) try {
     const response = await session.request(
       'PageActualites',
@@ -2357,14 +2405,16 @@ export async function readSchoolData(connection, options = {}) {
       })
     }
   } catch (error) {
-    if (!(error instanceof PronoteError && ['PRONOTE_REFUSED', 'PRONOTE_BUDGET'].includes(error.code)))
-      throw error
+    noteFailure('actualites', error, () => news.length > 0)
   }
 
   for (const [subjectId, teachers] of teachersBySubject) {
     const subject = subjects.get(subjectId)
     if (subject) subject.teacher = Array.from(teachers).join(', ')
   }
+
+  // Rien n'a pu être lu : l'écran doit parler d'échec, pas montrer un élève vide.
+  if (firstError && tried.size > 0 && missing.size === tried.size) throw firstError
 
   return {
     source: 'pronote',
@@ -2386,6 +2436,8 @@ export async function readSchoolData(connection, options = {}) {
     lifeEvents,
     threads,
     news,
+    // Ce qui n'a pas pu être lu : le client le signale sans jeter le reste.
+    unavailable,
     student: {
       name: text(resource.L),
       className: text(resource.classeDEleve),

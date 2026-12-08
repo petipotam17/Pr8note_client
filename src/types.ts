@@ -156,6 +156,14 @@ export interface SchoolSubjectAverage {
   max: number | null
 }
 
+/** Jeu de données que la dernière synchronisation n'a pas pu lire. */
+export interface SchoolUnavailable {
+  dataset: string
+  /** Libellé prêt à afficher, par exemple « ton emploi du temps ». */
+  label: string
+  reason: 'quota' | 'refus' | 'reseau'
+}
+
 /** Données lues sur le compte PRONOTE de l'élève, sans donnée inventée. */
 export interface SchoolData {
   source: 'pronote'
@@ -172,6 +180,8 @@ export interface SchoolData {
   lifeEvents: LifeEvent[]
   threads: Thread[]
   news: NewsItem[]
+  /** Jeux de données manquants : le reste de la synchronisation est valide. */
+  unavailable?: SchoolUnavailable[]
   student: {
     name: string
     className: string

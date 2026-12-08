@@ -444,6 +444,11 @@ function createFakePronote(options = {}) {
       authenticated = true
     } else {
       assert.equal(authenticated, true)
+      if (Array.isArray(options.failOn) && options.failOn.includes(envelope.id)) {
+        // Panne réelle : la page répond une erreur 500, comme un service
+        // partiellement indisponible.
+        return new Response('', { status: 500 })
+      }
       if (envelope.id === 'DernieresNotes') {
         responsePayload = gradesFor(payload.data.Periode.L)
       } else if (envelope.id === 'PageEmploiDuTemps') {
@@ -1190,4 +1195,28 @@ test('la première invocation tient en un seul passage de bout en bout', async (
   const used = portal.count()
   assert.ok(used >= 8 && used <= 15, `requêtes consommées : ${used}`)
   assert.ok(19 - used >= 4, `marge insuffisante : ${19 - used}`)
+})
+
+test('une panne de l’emploi du temps ne fait pas perdre les notes', async () => {
+  // Seul l'emploi du temps échoue : PRONOTE répond une erreur 500 sur cette
+  // page, alors que les autres répondent normalement.
+  const fake = createFakePronote({ failOn: ['PageEmploiDuTemps'] })
+  const school = await fetchSchoolData({
+    url: 'https://lycee.index-education.net/pronote/eleve.html',
+    jar,
+    fetchImpl: fake.fetchImpl,
+  })
+
+  // Ce qui a réussi reste là, au lieu d'être perdu avec le reste.
+  assert.equal(school.source, 'pronote')
+  assert.equal(school.generalAverage, 15.5)
+  assert.ok(school.grades.length >= 1)
+  assert.equal(school.subjects.length >= 1, true)
+
+  // La partie manquante est signalée, et elle seule.
+  assert.equal(school.lessons.length, 0)
+  assert.deepEqual(
+    school.unavailable,
+    [{ dataset: 'emploiDuTemps', label: 'ton emploi du temps', reason: 'reseau' }],
+  )
 })
