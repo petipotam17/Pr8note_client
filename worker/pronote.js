@@ -11,7 +11,7 @@
  * n'est renvoyée à la place.
  */
 
-const PRONOTE_TIMEOUT_MS = 15_000
+const PRONOTE_TIMEOUT_MS = 20_000
 const PRONOTE_SYNC_BUDGET_MS = 60_000
 const PRONOTE_MAX_REDIRECTS = 8
 const PRONOTE_USER_AGENT =
@@ -355,6 +355,12 @@ function failureKind(error) {
   )
   if (String(typed?.name || '') === 'AbortError') return 'T'
   const cause = `${String(typed?.cause?.code ?? '')} ${String(typed?.cause?.message ?? '')}`
+  const haystack = `${String(typed?.message ?? '')} ${cause}`
+  // Q : quota de sous-requêtes de l'hébergeur atteint. C'est la seule cause
+  // que le compteur ne peut pas devancer, il faut donc la nommer.
+  if (/too many subrequests/i.test(haystack)) return 'Q'
+  // L : la connexion a été coupée par le serveur, sans réponse HTTP.
+  if (/network connection lost|other side closed|connection lost/i.test(haystack)) return 'L'
   if (/ECONNRESET|ECONNREFUSED|EPIPE|socket hang up/i.test(cause)) return 'R'
   if (/ENOTFOUND|EAI_AGAIN|ENODATA|DNS|name resolution|resolve host/i.test(cause)) return 'D'
   return 'X'
@@ -417,6 +423,21 @@ function e3RequestClass(method, pathname) {
  * @param {{ headerFor(url: string): string; absorb(response: Response, url: string): void }} jar
  * @param {{ fetchImpl?: typeof fetch; allowedHosts: Set<string> }} options
  */
+/**
+ * Libère le corps d'une réponse qu'on ne lit pas (redirection, essai perdu).
+ * Une invocation Workers n'ouvre que quelques connexions à la fois : un corps
+ * laissé ouvert en garde une, et les requêtes suivantes finissent coupées.
+ *
+ * @param {Response} response
+ */
+async function discardBody(response) {
+  try {
+    await response.body?.cancel()
+  } catch {
+    // Un corps déjà lu ou verrouillé n'a rien à libérer.
+  }
+}
+
 async function fetchWithJar(url, init, jar, options) {
   const fetchImpl = options.fetchImpl || fetch
   const allowedHosts = options.allowedHosts
@@ -448,6 +469,7 @@ async function fetchWithJar(url, init, jar, options) {
 
     let response
     let fetchFailure = null
+    let timedOut = false
     // Une requête peut être coupée par la protection du site (reset
     // transitoire) : une seconde connexion suffit souvent. On rejoue donc
     // une fois une lecture comme un envoi, mais jamais après un délai
@@ -456,7 +478,11 @@ async function fetchWithJar(url, init, jar, options) {
     for (let attempt = 0; attempt < attempts && !response; attempt += 1) {
       takeSubrequest(options)
       const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), PRONOTE_TIMEOUT_MS)
+      let expired = false
+      const timer = setTimeout(() => {
+        expired = true
+        controller.abort()
+      }, PRONOTE_TIMEOUT_MS)
       try {
         response = await fetchImpl(current.toString(), {
           ...init,
@@ -468,17 +494,18 @@ async function fetchWithJar(url, init, jar, options) {
         })
       } catch (error) {
         fetchFailure = error
-        if (failureKind(error) === 'T' || attempt + 1 >= attempts) break
+        // Un abandon peut être rejeté par le runtime sous une erreur qui ne
+        // se nomme pas AbortError : le minuteur, lui, ne se trompe pas. Sans
+        // cela, un simple délai dépassé était annoncé comme une panne réseau.
+        timedOut = expired || controller.signal.aborted
+        if (timedOut || attempt + 1 >= attempts) break
       } finally {
         clearTimeout(timer)
       }
     }
     if (!response) {
       const error = fetchFailure
-      // Dans Workers, une requête interrompue rejette parfois un DOMException
-      // qui n'est pas une Error : se fier au nom évite de classer un délai
-      // comme une panne réseau.
-      const kind = failureKind(error)
+      const kind = timedOut ? 'T' : failureKind(error)
       const aborted = kind === 'T'
       const dns = kind === 'D'
       // Le saut qui échoue compte : le portail MonLycée (E3-E) et l'hôte
@@ -486,16 +513,28 @@ async function fetchWithJar(url, init, jar, options) {
       // inexistant (E3-D) ne se corrige pas en réessayant, et un PRONOTE
       // lent (E3-T) demande juste du temps.
       const entHop = isEntHostname(host)
+      // Le rang de la requête fautive dans l'invocation dit si le quota de
+      // l'hébergeur est atteint (@18, @20) ou si l'hôte coupe la connexion
+      // dès la première (@1, @2) : deux causes opposées, deux corrections.
+      const rank = Number(options?.budget?.used)
+      const rankTag = Number.isFinite(rank) ? `@${rank}` : ''
       const stage = aborted
         ? 'E3-T'
         : dns
           ? 'E3-D'
           : entHop
             ? 'E3-E'
-            : `E3-P${e3RequestClass(method, current.pathname)}${hostClassSuffix(host, options.entryHost)}#${kind}`
+            : `E3-P${e3RequestClass(method, current.pathname)}${hostClassSuffix(host, options.entryHost)}${rankTag}#${kind}`
       if (typeof options.recordFailure === 'function') {
         try {
-          options.recordFailure({ stage, method, url: current.toString(), body, error })
+          options.recordFailure({
+            stage,
+            method,
+            url: current.toString(),
+            body,
+            error,
+            used: Number(options?.budget?.used) || 0,
+          })
         } catch {
           // Le diagnostic ne doit jamais gêner la connexion.
         }
@@ -533,6 +572,7 @@ async function fetchWithJar(url, init, jar, options) {
         method = 'GET'
         body = undefined
       }
+      await discardBody(response)
       current = next
       continue
     }

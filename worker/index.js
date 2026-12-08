@@ -380,6 +380,20 @@ function redactUrl(value) {
  * @param {CookieJar} jar
  * @param {{ fetchImpl?: typeof fetch; maxRedirects?: number }} [options]
  */
+/**
+ * Libère le corps d'une réponse qu'on ne lit pas. Sans cela, chaque saut de
+ * redirection garde une connexion ouverte et les suivants sont coupés.
+ *
+ * @param {Response} response
+ */
+async function discardBody(response) {
+  try {
+    await response.body?.cancel()
+  } catch {
+    // Un corps déjà lu n'a rien à libérer.
+  }
+}
+
 async function fetchFollowing(url, init, jar, options = {}) {
   const fetchImpl = options.fetchImpl || fetch
   const maxRedirects = options.maxRedirects ?? MAX_REDIRECTS
@@ -412,7 +426,11 @@ async function fetchFollowing(url, init, jar, options = {}) {
     if (method === 'GET' || method === 'HEAD') headers.delete('Content-Type')
 
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+    let expired = false
+    const timer = setTimeout(() => {
+      expired = true
+      controller.abort()
+    }, REQUEST_TIMEOUT_MS)
     let response
     try {
       response = await fetchImpl(current.toString(), {
@@ -425,7 +443,10 @@ async function fetchFollowing(url, init, jar, options = {}) {
       })
     } catch (error) {
       if (error instanceof LoginError) throw error
-      const aborted = error instanceof Error && error.name === 'AbortError'
+      // Le minuteur est plus fiable que le nom de l'erreur : un abandon peut
+      // arriver sous une autre forme et ne doit pas être annoncé comme une
+      // panne réseau.
+      const aborted = expired || controller.signal.aborted
       throw new LoginError(
         aborted ? 'TIMEOUT' : 'NETWORK',
         aborted
@@ -451,6 +472,7 @@ async function fetchFollowing(url, init, jar, options = {}) {
         method = 'GET'
         body = undefined
       }
+      await discardBody(response)
       current = next
       continue
     }
@@ -1029,6 +1051,45 @@ function jsonHeaders(headers = {}) {
   }
 }
 
+/**
+ * Enregistre la cause exacte d'un échec PRONOTE, sans hôte ni identifiant ni
+ * cookie : le code d'étape seul ne distingue pas un quota d'une connexion
+ * coupée. Le diagnostic ne doit jamais gêner la connexion.
+ *
+ * @param {D1Database | undefined} db
+ * @param {{ stage?: string | null; method?: string; used?: number; error?: unknown } | null} failure
+ */
+async function recordNetworkFailure(db, failure) {
+  if (!db || !failure) return
+  try {
+    const error = failure.error
+    const typed = /** @type {{ message?: unknown; cause?: { code?: unknown; message?: unknown } }} */ (
+      error
+    )
+    const payload = {
+      stage: String(failure.stage ?? '').slice(0, 80),
+      method: String(failure.method ?? '').slice(0, 8),
+      used: Number(failure.used ?? 0) || 0,
+      name: error instanceof Error ? error.name : 'unknown',
+      message: String(typed?.message ?? '').slice(0, 200),
+      causeCode: String(typed?.cause?.code ?? '').slice(0, 40),
+      causeMessage: String(typed?.cause?.message ?? '').slice(0, 200),
+    }
+    await db
+      .prepare(
+        'CREATE TABLE IF NOT EXISTS diag_net (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, payload TEXT NOT NULL)',
+      )
+      .run()
+    await db
+      .prepare('INSERT INTO diag_net (created_at, payload) VALUES (?, ?)')
+      .bind(Date.now(), JSON.stringify(payload))
+      .run()
+    await db.prepare('DELETE FROM diag_net WHERE created_at < ?').bind(Date.now() - 3_600_000).run()
+  } catch {
+    // Le diagnostic ne doit jamais gêner la connexion.
+  }
+}
+
 /** @param {unknown} error @param {Record<string, string>} headers */
 function errorResponse(error, headers) {
   if (error instanceof LoginError) {
@@ -1163,6 +1224,21 @@ async function handleRequest(request, env, login) {
     return new Response(null, { status: 204, headers })
   }
 
+  // Diagnostic temporaire : dernière cause exacte d'échec réseau côté PRONOTE.
+  // Aucun hôte, identifiant ni cookie n'y figure.
+  if (url.pathname === '/probe-last' && request.method === 'GET') {
+    let last = null
+    try {
+      const row = await env?.DB?.prepare(
+        'SELECT payload FROM diag_net ORDER BY id DESC LIMIT 1',
+      ).first()
+      last = row?.payload ? JSON.parse(String(row.payload)) : null
+    } catch {
+      last = null
+    }
+    return new Response(JSON.stringify({ last }), { status: 200, headers: jsonHeaders() })
+  }
+
   if (url.pathname === '/health' && request.method === 'GET') {
     return new Response(JSON.stringify({ ok: true, service: 'pr8note-auth' }), {
       status: 200,
@@ -1236,8 +1312,15 @@ async function handleRequest(request, env, login) {
 
     const jar = restoreJar(state.jar)
     const budget = { used: 0, max: SCHOOL_SUBREQUEST_BUDGET }
+    const failures = []
+    const recordFailure = (failure) => failures.push(failure)
     try {
-      const connection = await resumePronoteSession({ entry: state.entry, jar, budget })
+      const connection = await resumePronoteSession({
+        entry: state.entry,
+        jar,
+        budget,
+        recordFailure,
+      })
       const school = await readSchoolData(connection)
       const student = {
         ...(state.student ?? {}),
@@ -1250,6 +1333,11 @@ async function handleRequest(request, env, login) {
       )
     } catch (error) {
       logSchoolFailure(error, 1)
+      const recorded = failures.length ? failures[failures.length - 1] : null
+      await recordNetworkFailure(
+        env?.DB,
+        recorded ?? { stage: schoolFailure(error, 1).stage, used: budget.used, error },
+      )
       return new Response(
         JSON.stringify({
           student: state.student ?? null,
