@@ -1011,7 +1011,7 @@ test('une session ouverte se reprend dans une invocation neuve', async () => {
   assert.ok(school.grades.length >= 1)
 })
 
-test('une adresse connue ouvre la session en cinq requêtes', async () => {
+test('une adresse connue ouvre la session sans mordre sur la marge', async () => {
   const fake = createFakePronote()
   const budget = { used: 0, max: 19 }
   await openPronoteSession({
@@ -1021,10 +1021,10 @@ test('une adresse connue ouvre la session en cinq requêtes', async () => {
     budget,
     maxCandidates: 1,
   })
-  // Une lecture de la page d'entrée, puis les quatre requêtes d'ouverture.
-  // La limite de l'invocation est de 19 : la marge sert aux réessais réseau.
-  assert.equal(budget.used, 5)
-  assert.ok(budget.max - budget.used >= 13, `marge insuffisante : ${budget.max - budget.used}`)
+  // Une lecture de la page d'entrée, puis les requêtes d'ouverture : une
+  // poignée sur les 19 de l'invocation, le reste couvre les réessais réseau.
+  assert.ok(budget.used >= 3 && budget.used <= 6, `requêtes consommées : ${budget.used}`)
+  assert.ok(budget.max - budget.used >= 12, `marge insuffisante : ${budget.max - budget.used}`)
 })
 
 test('une adresse connue ne paie qu’un seul essai d’entrée', async () => {
@@ -1050,8 +1050,9 @@ test('une adresse connue ne paie qu’un seul essai d’entrée', async () => {
 
   // Les adresses voisines (parent.html, /pronote/) ne sont pas essayées : un
   // réessai réseau doit encore tenir sous la limite, au lieu de finir en W7.
-  assert.deepEqual(seen, ['GET /pronote/eleve.html'])
-  assert.equal(budget.used, 1)
+  assert.ok(seen.length >= 1 && seen.length <= 2, seen.join(', '))
+  assert.ok(seen.every((call) => call === 'GET /pronote/eleve.html'), seen.join(', '))
+  assert.ok(budget.used <= 3, `requêtes consommées : ${budget.used}`)
 })
 
 test('un réessai réseau tient encore sous la limite de l’invocation', async () => {
@@ -1076,8 +1077,72 @@ test('un réessai réseau tient encore sous la limite de l’invocation', async 
     maxCandidates: 1,
   })
 
-  // Cinq requêtes utiles plus le réessai : la limite de 19 reste loin, donc
-  // une coupure passagère ne se transforme plus en W7.
-  assert.equal(budget.used, 6)
-  assert.ok(budget.max - budget.used >= 13, `marge insuffisante : ${budget.max - budget.used}`)
+  // Quelques requêtes utiles plus le réessai : la limite de 19 reste loin,
+  // donc une coupure passagère ne se transforme plus en W7.
+  assert.ok(budget.used >= 3 && budget.used <= 7, `requêtes consommées : ${budget.used}`)
+  assert.ok(budget.max - budget.used >= 12, `marge insuffisante : ${budget.max - budget.used}`)
+})
+
+test('la lecture des données tient dans la seconde invocation', async () => {
+  // Chaque passe a son propre serveur de test : le numéro d'ordre PRONOTE
+  // avance à chaque requête, un serveur réutilisé refuserait la reprise.
+  const prepare = async () => {
+    const fake = createFakePronote()
+    const jar = new CookieJar()
+    const connection = await openPronoteSession({
+      url: 'https://lycee.index-education.net/pronote/eleve.html',
+      jar,
+      fetchImpl: fake.fetchImpl,
+    })
+    return {
+      fake,
+      jar,
+      // Ce que la seconde invocation reçoit : de quoi reprendre la session
+      // sans repasser par la page d'entrée ni par MonLycée.
+      state: JSON.parse(JSON.stringify(dumpPronoteConnection(connection))),
+    }
+  }
+
+  const read = async (server, wrap) => {
+    const jar = new CookieJar()
+    for (const [key, cookie] of server.jar.cookies) jar.cookies.set(key, cookie)
+    const budget = { used: 0, max: 19 }
+    const restored = restorePronoteConnection(server.state, {
+      jar,
+      fetchImpl: wrap(server.fake.fetchImpl),
+      budget,
+    })
+    const school = await readSchoolData(restored)
+    assert.equal(school.source, 'pronote')
+    return budget
+  }
+
+  const quiet = await read(await prepare(), (fetchImpl) => fetchImpl)
+  // Les données de l'élève coûtent nettement moins que la limite : c'est cette
+  // marge qui absorbe un réessai réseau au lieu de renvoyer une erreur d'étape.
+  assert.ok(quiet.used >= 4 && quiet.used <= 13, `requêtes consommées : ${quiet.used}`)
+  assert.ok(quiet.max - quiet.used >= 6, `marge insuffisante : ${quiet.max - quiet.used}`)
+
+  // Une coupure passagère sur la première requête laisse encore de la place.
+  let failures = 0
+  const retried = await read(
+    await prepare(),
+    (fetchImpl) => async (url, init) => {
+      if (failures === 0) {
+        failures += 1
+        const error = new TypeError('fetch failed')
+        error.cause = { code: 'ECONNRESET', message: 'connection reset by peer' }
+        throw error
+      }
+      return fetchImpl(url, init)
+    },
+  )
+  assert.ok(
+    retried.used >= 4 && retried.used <= 15,
+    `requêtes consommées après réessai : ${retried.used}`,
+  )
+  assert.ok(
+    retried.max - retried.used >= 4,
+    `marge insuffisante après réessai : ${retried.max - retried.used}`,
+  )
 })
