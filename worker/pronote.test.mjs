@@ -1010,3 +1010,74 @@ test('une session ouverte se reprend dans une invocation neuve', async () => {
   assert.equal(school.generalAverage, 15.5)
   assert.ok(school.grades.length >= 1)
 })
+
+test('une adresse connue ouvre la session en cinq requêtes', async () => {
+  const fake = createFakePronote()
+  const budget = { used: 0, max: 19 }
+  await openPronoteSession({
+    url: 'https://lycee.index-education.net/pronote/eleve.html',
+    jar: new CookieJar(),
+    fetchImpl: fake.fetchImpl,
+    budget,
+    maxCandidates: 1,
+  })
+  // Une lecture de la page d'entrée, puis les quatre requêtes d'ouverture.
+  // La limite de l'invocation est de 19 : la marge sert aux réessais réseau.
+  assert.equal(budget.used, 5)
+  assert.ok(budget.max - budget.used >= 13, `marge insuffisante : ${budget.max - budget.used}`)
+})
+
+test('une adresse connue ne paie qu’un seul essai d’entrée', async () => {
+  const seen = []
+  const budget = { used: 0, max: 19 }
+  const fetchImpl = async (url, init = {}) => {
+    seen.push(`${(init.method || 'GET').toUpperCase()} ${new URL(url).pathname}`)
+    // Page sans bloc Start : l'adresse ne mène pas à l'Espace élève.
+    return new Response('<!doctype html><html><body>Accueil</body></html>', { status: 200 })
+  }
+
+  await assert.rejects(
+    () =>
+      openPronoteSession({
+        url: 'https://lycee.index-education.net/pronote/eleve.html',
+        jar: new CookieJar(),
+        fetchImpl,
+        budget,
+        maxCandidates: 1,
+      }),
+    (error) => error instanceof PronoteError && error.stage === 'E9',
+  )
+
+  // Les adresses voisines (parent.html, /pronote/) ne sont pas essayées : un
+  // réessai réseau doit encore tenir sous la limite, au lieu de finir en W7.
+  assert.deepEqual(seen, ['GET /pronote/eleve.html'])
+  assert.equal(budget.used, 1)
+})
+
+test('un réessai réseau tient encore sous la limite de l’invocation', async () => {
+  const fake = createFakePronote()
+  let failures = 0
+  const flaky = async (url, init) => {
+    if (failures === 0) {
+      failures += 1
+      const error = new TypeError('fetch failed')
+      error.cause = { code: 'ECONNRESET', message: 'connection reset by peer' }
+      throw error
+    }
+    return fake.fetchImpl(url, init)
+  }
+  const budget = { used: 0, max: 19 }
+
+  await openPronoteSession({
+    url: 'https://lycee.index-education.net/pronote/eleve.html',
+    jar: new CookieJar(),
+    fetchImpl: flaky,
+    budget,
+    maxCandidates: 1,
+  })
+
+  // Cinq requêtes utiles plus le réessai : la limite de 19 reste loin, donc
+  // une coupure passagère ne se transforme plus en W7.
+  assert.equal(budget.used, 6)
+  assert.ok(budget.max - budget.used >= 13, `marge insuffisante : ${budget.max - budget.used}`)
+})

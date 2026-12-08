@@ -945,6 +945,9 @@ export async function loginToMonlycee(username, password, options = {}) {
         credentials,
         budget,
         progress,
+        // L'adresse de l'élève est lue seule : un réessai réseau doit rester
+        // possible sous la limite de l'invocation, sans finir en W7.
+        maxCandidates: candidate === savedUrl ? 1 : 3,
       })
       break
     } catch (error) {

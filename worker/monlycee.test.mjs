@@ -321,3 +321,30 @@ test('une adresse qui ouvre PRONOTE n’est pas réessayée après un échec de 
     `adresse devinée essayée : ${seen.join(', ')}`,
   )
 })
+
+
+test('une adresse PRONOTE connue laisse la marge d’un réessai réseau', async () => {
+  const { fetchImpl, calls } = mockFetch()
+  let used = 0
+  const counting = async (url, init) => {
+    used += 1
+    return fetchImpl(url, init)
+  }
+
+  await loginToMonlycee('camille.durand', 'secret', {
+    fetchImpl: counting,
+    startUrl: START,
+    pronoteUrl: 'https://0782567s.index-education.net/pronote/eleve.html',
+  })
+
+  // Six requêtes MonLycée, puis — l'hôte PRONOTE ne répond pas dans ce double —
+  // l'essai d'entrée (réessayé une fois) et une seule découverte de secours.
+  assert.equal(used, 9, `requêtes consommées : ${used}`)
+  assert.ok(used <= 9, `marge insuffisante pour un réessai : ${used}`)
+  // Aucune adresse voisine n'est essayée : PRONOTE n'est contacté que sur
+  // l'adresse fournie par l'élève.
+  assert.ok(
+    calls.every((call) => !/index-education\.net/.test(call.url) || call.url.includes('0782567s')),
+    calls.map((call) => call.url).join(', '),
+  )
+})

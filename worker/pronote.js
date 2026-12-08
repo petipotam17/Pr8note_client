@@ -1373,6 +1373,7 @@ export async function openPronoteEntry({
   recordFailure = null,
   budget = null,
   progress = null,
+  maxCandidates = 3,
 }) {
   const normalized = normalizePronoteUrl(url)
   if (!normalized)
@@ -1397,11 +1398,14 @@ export async function openPronoteEntry({
   let score = -1
   let entLogins = 0
   // Chaque point d'entrée peut coûter une nouvelle connexion à l'ENT ; le
-  // budget de l'invocation ne permet pas de les essayer tous.
-  const maxCandidates = 3
+  // budget de l'invocation ne permet pas de les essayer tous. Quand l'élève
+  // a fourni son adresse, une seule page est lue : l'exploration des voisines
+  // n'a de sens que pour une adresse devinée, et elle mangeait la marge qui
+  // sert à réessayer une coupure réseau passagère.
+  const limit = Number.isFinite(maxCandidates) ? Math.max(1, Number(maxCandidates)) : 3
   let explored = 0
   for (const candidate of candidates) {
-    if (explored >= maxCandidates) break
+    if (explored >= limit) break
     if (budget && Number.isFinite(budget.max) && budget.used >= budget.max) {
       // Sans budget, explorer davantage ne ferait qu'échouer plus loin :
       // on le dit franchement au lieu d'annoncer une page inattendue.
